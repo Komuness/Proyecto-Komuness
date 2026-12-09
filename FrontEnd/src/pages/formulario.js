@@ -1,6 +1,10 @@
+import { filterValidFiles, acceptAttr } from '../utils/fileValidation';
 import { useState, useEffect } from "react";
 import { IoMdClose, IoMdRemove, IoMdAdd } from "react-icons/io";
 import { API_URL } from "../utils/api";
+import { useAuth } from "../components/context/AuthContext";
+import { puedeGestionarCuentasRegresivas } from "../utils/permisos";
+import { fechaHoraCRaISO } from "../utils/cuentaRegresiva";
 import { toast } from "react-hot-toast";
 import CategoriaSelector from '../components/generic/categoriaSelector';
 import AlertaLimitePublicaciones from '../components/AlertaLimitePublicaciones';
@@ -10,6 +14,7 @@ import TextAreaComponent from '../components/TextAreaComponent';
 import ConfirmDialog from "../components/ConfirmDialog";
 import { useLockBodyScroll } from "../hooks/useLockBodyScroll";
 import { useConfirmDialog } from "../hooks/useConfirmDialog";
+import { useFormShortcuts } from "../hooks/useFormShortcuts";
 import {
   readSessionDraft,
   removeSessionDraft,
@@ -76,6 +81,7 @@ const getInitialFormValues = (tag) => ({
   publicado: false,
   fechaEvento: "",
   horaEvento: "",
+  mostrarCuentaRegresiva: false,
   precio: "",
   moneda: "CRC",
   precioNegociable: false,
@@ -93,6 +99,8 @@ const getPersistedFormData = (formData) => {
 };
 
 export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
+  const { user } = useAuth();
+  const puedeCuentaRegresiva = puedeGestionarCuentasRegresivas(user);
   const [mostrarAlerta, setMostrarAlerta] = useState(false);
   const [enlacesExternos, setEnlacesExternos] = useState(createDefaultEnlaces);
   const [ubicacion, setUbicacion] = useState(createDefaultUbicacion);
@@ -212,14 +220,15 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
     }));
   };
 
-  const handleImageChange = (e) => {
-    const files = Array.from(e.target.files || []);
+  const handleImageChange = async (e) => {
+    const selected = Array.from(e.target.files || []);
+    // Permite volver a elegir el mismo archivo después de quitarlo de la vista previa
+    e.target.value = "";
+    const { valid: files } = await filterValidFiles(selected, "images");
     if (files.length > 0) {
       setHasChanges(true);
     }
     setFormData((prev) => ({ ...prev, archivos: [...prev.archivos, ...files] }));
-    // Permite volver a elegir el mismo archivo después de quitarlo de la vista previa
-    e.target.value = "";
   };
 
   const handleRemoveImage = (index) => {
@@ -307,7 +316,7 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
   };
 
   const handleSubmit = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
 
     const errorValidacion = validarFormulario();
     if (errorValidacion) {
@@ -324,6 +333,9 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
     data.append("publicado", String(formData.publicado));
     data.append("fechaEvento", formData.fechaEvento || "");
     data.append("horaEvento", formData.horaEvento || "");
+    const conCuentaRegresiva =
+      formData.tag === "evento" && puedeCuentaRegresiva && formData.mostrarCuentaRegresiva === true;
+    data.append("mostrarCuentaRegresiva", String(conCuentaRegresiva));
     data.append("precio", formData.precio || "");
     data.append("moneda", formData.moneda || "CRC");
     data.append("precioNegociable", String(formData.precioNegociable));
@@ -353,6 +365,12 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
 
     try {
       await enviarPublicacion(data);
+      if (conCuentaRegresiva) {
+        const objetivo = fechaHoraCRaISO(formData.fechaEvento, formData.horaEvento);
+        if (!objetivo || Date.parse(objetivo) <= Date.now()) {
+          toast("El evento se creó, pero no tiene una fecha futura para la cuenta regresiva");
+        }
+      }
       removeSessionDraft(draftStorageKey);
       onClose?.();
     } catch (error) {
@@ -366,6 +384,13 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
       // Para otros errores, el toast.promise ya los manejó
     }
   };
+
+  useFormShortcuts({
+    isOpen,
+    enabled: !dialog.isOpen && !mostrarAlerta,
+    onSave: handleSubmit,
+    onClose: handleClose,
+  });
 
   const enviarPublicacion = async (data) => {
     // Primero hacemos la petición sin toast para poder manejar el 403 de manera especial
@@ -741,7 +766,7 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
               <label className="campo-label">Imágenes *:</label>
               <input
                 type="file"
-                accept="image/*"
+                accept={acceptAttr('images')}
                 multiple
                 onChange={handleImageChange}
                 className="campo-input"
@@ -801,6 +826,30 @@ export const FormularioPublicacion = ({ isOpen, onClose, openTag }) => {
                   />
                 </div>
 
+                {puedeCuentaRegresiva && (
+                  <div className="precio-negociable-box" style={{ gridColumn: "1 / -1" }}>
+                    <div className="precio-negociable-header">
+                      <input
+                        id="mostrarCuentaRegresivaCrear"
+                        type="checkbox"
+                        name="mostrarCuentaRegresiva"
+                        checked={formData.mostrarCuentaRegresiva === true}
+                        onChange={handleChange}
+                        className="precio-negociable-checkbox"
+                      />
+                      <label
+                        htmlFor="mostrarCuentaRegresivaCrear"
+                        className="precio-negociable-label"
+                      >
+                        Mostrar cuenta regresiva en la principal
+                      </label>
+                    </div>
+                    <p className="precio-negociable-help">
+                      Aparece en la página de inicio cuando el evento esté
+                      publicado.
+                    </p>
+                  </div>
+                )}
               </>
             )}
 

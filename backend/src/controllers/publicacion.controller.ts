@@ -19,12 +19,22 @@ import {
   calculatePublicationExpirationDate,
 } from "../utils/publicacionExpiration";
 import { validarUbicacion } from "../utils/ubicacion";
+import {
+  findPublicacionesEnlazadas,
+  sincronizarPublicacionesEnlazadas,
+} from "../utils/publicacionEnlazada";
 import { sendEmail } from "../utils/mail"; // usa el mismo transporter que recuperación
 import { modelUsuario } from "../models/usuario.model"; // ← Modelo de usuarios
+import { puedeGestionarCuentasRegresivas } from "../utils/cuentaRegresiva";
+import {
+  sincronizarCuentaRegresivaDeEvento,
+  eliminarCuentaRegresivaDeEvento,
+} from "../services/cuentaRegresiva.service";
 import {
   createComentarioPublicacionNotificacion,
   createRespuestaComentarioNotificacion,
   notificarNuevaPublicacion,
+  notificarPublicacionAutomatica,
 } from "../services/notificacion.service";
 
 const LOG_ON = process.env.LOG_PUBLICACION === "1";
@@ -235,6 +245,30 @@ function validateAndNormalizePricing(
   };
 }
 
+// UI65: crea el contador de la principal si quien crea el evento marcó la
+// casilla y tiene permiso. Un fallo aquí nunca debe romper la publicación.
+async function crearCuentaRegresivaSiCorresponde(req: Request, savePost: any) {
+  try {
+    const usuario = (req as any).user;
+    if (parseBoolean((req.body as any)?.mostrarCuentaRegresiva) !== true) return;
+    if (!puedeGestionarCuentasRegresivas(usuario)) return;
+    await sincronizarCuentaRegresivaDeEvento(savePost, {
+      crearSiNoExiste: true,
+      creadoPor: String(usuario._id),
+    });
+  } catch (error) {
+    console.warn("No se pudo crear la cuenta regresiva del evento", error);
+  }
+}
+
+async function sincronizarCuentaRegresiva(publicacion: any) {
+  try {
+    await sincronizarCuentaRegresivaDeEvento(publicacion, { crearSiNoExiste: false });
+  } catch (error) {
+    console.warn("No se pudo sincronizar la cuenta regresiva del evento", error);
+  }
+}
+
 // Normaliza hora del evento en formato HH:mm (24h). Si no cumple, se ignora.
 function parseHoraEvento(input: any): string | undefined {
   if (typeof input !== "string") return undefined;
@@ -265,6 +299,10 @@ export const createPublicacion = async (
 ): Promise<void> => {
   try {
     const body = req.body as IPublicacion & Record<string, any>;
+
+    // Solo el backend puede marcar una publicación como automática; así no se
+    // puede omitir la categoría obligatoria enviando publicacionOrigenId.
+    delete body.publicacionOrigenId;
 
     // 🔴 Autor siempre desde el token
     const userId = (req as any).user?._id;
@@ -322,6 +360,7 @@ export const createPublicacion = async (
     const nuevaPublicacion = new modelPublicacion(publicacion);
 
     const savePost = await nuevaPublicacion.save();
+    await crearCuentaRegresivaSiCorresponde(req, savePost);
 
     // Notificación por correo a admins (aprobación)
     try {
@@ -364,6 +403,10 @@ export const createPublicacionA = async (
   try {
     const publicacion = req.body as IPublicacion & Record<string, any>;
     const user = req.user;
+
+    // Solo el backend puede marcar una publicación como automática; así no se
+    // puede omitir la categoría obligatoria enviando publicacionOrigenId.
+    delete publicacion.publicacionOrigenId;
 
     if (!user) {
       res.status(401).json({ message: "No autorizado" });
@@ -474,10 +517,11 @@ export const createPublicacionA = async (
     });
 
     const savePost = await nuevaPublicacion.save();
+    await crearCuentaRegresivaSiCorresponde(req, savePost);
 
     // BKD38: al crear un evento o emprendimiento, generar automáticamente
-    // una publicación independiente en el feed general. Solo ocurre al
-    // crear (no hay sincronización si luego se edita o borra el original).
+    // una publicación en el feed general, enlazada por publicacionOrigenId.
+    // Las ediciones y el borrado se sincronizan entre ambos (BKD67).
     if (tag === "evento" || tag === "emprendimiento") {
       try {
         // Copia independiente de los adjuntos: no reusar el mismo key de
@@ -513,7 +557,25 @@ export const createPublicacionA = async (
           publicacionOrigenId: savePost._id,
         });
 
-        await publicacionAutomatica.save();
+        const autoGuardada = await publicacionAutomatica.save();
+
+        // BKD68: si la automática ya nace publicada (la creó un admin),
+        // notificar a todos los usuarios. Si nace pendiente, la notificación
+        // se envía cuando se aprueba el evento/emprendimiento (updatePublicacion).
+        if (autoGuardada.publicado) {
+          try {
+            await notificarPublicacionAutomatica({
+              publicacionId: autoGuardada._id.toString(),
+              titulo: autoGuardada.titulo,
+              tagOrigen: tag,
+            });
+          } catch (notiError) {
+            console.warn(
+              "[Publicaciones][createPublicacionA] No se pudo notificar la publicación automática:",
+              notiError,
+            );
+          }
+        }
       } catch (e) {
         console.warn(
           "[Publicaciones][createPublicacionA] No se pudo crear la publicación automática:",
@@ -813,35 +875,77 @@ export const updatePublicacion = async (
       return;
     }
 
-    // BKD38: al aprobar un evento/emprendimiento, aprobar también la
-    // publicación automática que se generó con él (si sigue pendiente).
-    const seAprobo = !publicacionActual.publicado && updatedData.publicado === true;
-    if (
-      seAprobo &&
-      (publicacion.tag === "evento" || publicacion.tag === "emprendimiento")
-    ) {
-      await modelPublicacion.updateMany(
-        { publicacionOrigenId: publicacion._id, publicado: false },
-        { $set: { publicado: true } },
-      );
+    await sincronizarCuentaRegresiva(publicacion);
+
+    // BKD68: parseBoolean para soportar "true" (string) que llega por
+    // multipart/form-data; antes `=== true` nunca se cumplía en ese caso.
+    const seAprobo =
+      !publicacionActual.publicado &&
+      parseBoolean(updatedData.publicado) === true;
+
+    const esEventoOEmprendimiento =
+      publicacion.tag === "evento" || publicacion.tag === "emprendimiento";
+
+    // BKD38 + BKD68: al aprobar un evento/emprendimiento, aprobar también la
+    // publicación automática que se generó con él (si sigue pendiente) y
+    // notificar a todos los usuarios por cada una.
+    if (seAprobo && esEventoOEmprendimiento) {
+      const pendientes = await modelPublicacion
+        .find({ publicacionOrigenId: publicacion._id, publicado: false })
+        .select("_id titulo");
+
+      if (pendientes.length) {
+        await modelPublicacion.updateMany(
+          { _id: { $in: pendientes.map((p) => p._id) } },
+          { $set: { publicado: true } },
+        );
+
+        for (const auto of pendientes) {
+          try {
+            await notificarPublicacionAutomatica({
+              publicacionId: auto._id.toString(),
+              titulo: auto.titulo,
+              tagOrigen: publicacion.tag,
+            });
+          } catch (notiError) {
+            console.warn(
+              "No se pudo notificar la publicación automática",
+              notiError,
+            );
+          }
+        }
+      }
     }
 
-    //Notificación a usuarios suscritos a categoría
+    // BKD67: pasar los cambios de los campos compartidos al documento
+    // enlazado (original ↔ publicación automática). Incluye `publicado`,
+    // así que aprobar uno aprueba también el otro. Va después de BKD68 para
+    // que la publicación automática siga pendiente cuando se notifica arriba.
+    await sincronizarPublicacionesEnlazadas(publicacion, Object.keys(updatedData));
+
+    // Notificación a usuarios suscritos a categoría.
+    // BKD68: para evento/emprendimiento ya se notifica a todos mediante la
+    // publicación automática, así que se omite para no duplicar el aviso.
     const autor = publicacionActual.autor as any;
-    if(seAprobo){
-      const nombreAutor = [autor.nombre, autor.apellido].filter(Boolean).join(" ").trim();
+    if (seAprobo && !esEventoOEmprendimiento) {
+      const nombreAutor = [autor.nombre, autor.apellido]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
       try {
         await notificarNuevaPublicacion({
           autor: nombreAutor,
           contenidoBreve: publicacionActual.contenidoBreve,
           publicacionId: id,
-          categoriaId: publicacionActual.categoria.toString()
+          categoriaId: publicacionActual.categoria.toString(),
         });
       } catch (notificacionError) {
-        console.warn('No se pudo crear notificación de publicación', notificacionError);
+        console.warn(
+          "No se pudo crear notificación de publicación",
+          notificacionError,
+        );
       }
     }
-    
 
     res.status(200).json(publicacion);
   } catch (error) {
@@ -864,23 +968,24 @@ export const deletePublicacion = async (
       return;
     }
 
-    // BKD38: si se rechaza (borra) un evento/emprendimiento que todavía no
-    // estaba aprobado, borrar también su publicación automática pendiente.
-    // Las que ya están publicadas no se tocan (no hay sincronización).
+    // BKD67: un evento/emprendimiento y su publicación automática se borran
+    // juntos, se elimine cualquiera de los dos, para no dejar huérfanas.
     const documentosBorrados: any[] = [deletedPost];
-    if (
-      !deletedPost.publicado &&
-      (deletedPost.tag === "evento" || deletedPost.tag === "emprendimiento")
-    ) {
-      const copias = await modelPublicacion.find({
-        publicacionOrigenId: deletedPost._id,
-        publicado: false,
+    const enlazadas = await findPublicacionesEnlazadas(deletedPost);
+    if (enlazadas.length) {
+      await modelPublicacion.deleteMany({
+        _id: { $in: enlazadas.map((p) => p._id) },
       });
-      if (copias.length) {
-        await modelPublicacion.deleteMany({
-          _id: { $in: copias.map((c) => c._id) },
-        });
-        documentosBorrados.push(...copias);
+      documentosBorrados.push(...enlazadas);
+    }
+
+    // UI65: si se borró un evento (directo o arrastrado por su publicación),
+    // se va también su cuenta regresiva.
+    for (const doc of documentosBorrados) {
+      try {
+        await eliminarCuentaRegresivaDeEvento(doc._id);
+      } catch (error) {
+        console.warn("No se pudo eliminar la cuenta regresiva del evento", error);
       }
     }
 

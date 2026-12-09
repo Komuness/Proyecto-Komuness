@@ -1,10 +1,13 @@
+import { filterValidFiles, acceptAttr } from '../utils/fileValidation';
 import { useState, useEffect } from "react";
 import { IoMdClose, IoMdRemove, IoMdAdd } from "react-icons/io";
 import { API_URL } from "../utils/api";
 import { toast } from "react-hot-toast";
 import CategoriaSelector from "./generic/categoriaSelector";
+import { CuentaRegresivaEventoToggle } from "./CuentaRegresivaEventoToggle";
 import "../CSS/formularioPublicacion.css";
 import { useLockBodyScroll } from "../hooks/useLockBodyScroll";
+import { useFormShortcuts } from "../hooks/useFormShortcuts";
 import {
   readSessionDraft,
   removeSessionDraft,
@@ -216,8 +219,10 @@ export const EditarPublicacionModal = ({
     }));
   };
 
-  const handleImageChange = (e) => {
-    const files = Array.from(e.target.files || []);
+  const handleImageChange = async (e) => {
+    const selected = Array.from(e.target.files || []);
+    e.target.value = "";
+    const { valid: files } = await filterValidFiles(selected, "images");
     setNuevasImagenes((prev) => [...prev, ...files]);
   };
 
@@ -251,7 +256,7 @@ export const EditarPublicacionModal = ({
   );
 
   const handleSubmit = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
 
     const requiereFoto = publicacion.tag === "evento" || publicacion.tag === "emprendimiento";
       if (requiereFoto && imagenesMantenidas.length + nuevasImagenes.length === 0) {
@@ -391,6 +396,12 @@ export const EditarPublicacionModal = ({
       setCargando(false);
     }
   };
+
+  useFormShortcuts({
+    isOpen,
+    onSave: cargando || haAlcanzadoLimite ? undefined : handleSubmit,
+    onClose,
+  });
 
   if (!isOpen) return null;
 
@@ -799,7 +810,7 @@ export const EditarPublicacionModal = ({
             <input
               id="nuevasImagenes"
               type="file"
-              accept="image/*"
+              accept={acceptAttr('images')}
               multiple
               onChange={handleImageChange}
               className="campo-input"
@@ -863,6 +874,8 @@ export const EditarPublicacionModal = ({
                   required
                 />
               </div>
+
+              <CuentaRegresivaEventoToggle publicacion={publicacion} />
             </>
           )}
 

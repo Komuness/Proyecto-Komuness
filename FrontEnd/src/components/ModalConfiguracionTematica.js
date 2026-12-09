@@ -1,3 +1,4 @@
+import { verifySingleFile, acceptAttr } from '../utils/fileValidation';
 import React, { useEffect, useMemo, useState } from "react";
 import { toast } from "react-hot-toast";
 import {
@@ -10,7 +11,9 @@ import {
   FiX,
 } from "react-icons/fi";
 import { API_URL } from "../utils/api";
+import { useFormShortcuts } from "../hooks/useFormShortcuts";
 import { DEFAULT_THEME, useTheme } from "./context/ThemeContext";
+import "../CSS/adminModales.css";
 
 const COLOR_REGEX = /^#(?:[0-9a-fA-F]{3}){1,2}$/;
 const MAX_INLINE_THEME_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -248,6 +251,7 @@ const ModalConfiguracionTematica = ({ isOpen, onClose }) => {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    if (!(await verifySingleFile(file, "images"))) return;
 
     setUploadingScheduleImage(true);
     try {
@@ -388,10 +392,16 @@ const ModalConfiguracionTematica = ({ isOpen, onClose }) => {
     onClose();
   };
 
+  useFormShortcuts({
+    isOpen,
+    onSave: handleSaveAll,
+    onClose: handleCancel,
+  });
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+    <div className="kw-admin-modal fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
       <div className="bg-white rounded-xl shadow-2xl max-w-6xl w-full max-h-[92vh] overflow-y-auto">
         <div className="sticky top-0 bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between z-10">
           <div>
@@ -555,7 +565,7 @@ const ModalConfiguracionTematica = ({ isOpen, onClose }) => {
                               Seleccionar imagen
                               <input
                                 type="file"
-                                accept="image/png,image/jpeg,image/jpg,image/webp,image/gif"
+                                accept={acceptAttr("images")}
                                 className="hidden"
                                 onChange={handleScheduleBackgroundUpload}
                                 disabled={uploadingScheduleImage}
@@ -808,16 +818,3 @@ const ModalConfiguracionTematica = ({ isOpen, onClose }) => {
 };
 
 export default ModalConfiguracionTematica;
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useEffect } from 'react'
+import { useFormShortcuts } from '../hooks/useFormShortcuts'
 import DocumentCard from './documentCard'
 import DocumentModal from './documentModal'
 import { useParams, useNavigate, useLocation } from "react-router-dom"
@@ -17,6 +18,7 @@ import { IoMdArrowRoundBack } from "react-icons/io"
 import { useDropzone } from 'react-dropzone'
 import { CheckmarkIcon, toast } from "react-hot-toast"
 import { useAuth } from "../components/context/AuthContext"
+import { filterValidFiles } from '../utils/fileValidation'
 import { API_URL } from '../utils/api'
 
 // Función auxiliar para mapear tipos de archivo
@@ -31,6 +33,25 @@ const mapTipoArchivo = (tipo) => {
   if (tipoLower.includes('zip') || tipoLower.includes('compressed')) return 'zip'
   return 'default'
 }
+
+
+// Campo para renombrar un archivo antes de subirlo (la extensión no es editable)
+const FileNameField = ({ value, ext, error, onChange }) => (
+  <div className="w-full max-w-md flex flex-col gap-1">
+    <label className="text-sm text-gray-600">Nombre del archivo</label>
+    <div className="flex items-center gap-2">
+      <input
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        maxLength={150}
+        className={`flex-1 px-3 py-2 border rounded-lg text-black focus:outline-none focus:ring-2 ${error ? 'border-red-500 focus:ring-red-400' : 'focus:ring-blue-500'}`}
+      />
+      <span className="text-gray-500 text-sm">{ext}</span>
+    </div>
+    {error && <span className="text-red-600 text-xs">{error}</span>}
+  </div>
+)
 
 export const Biblioteca = () => {
   const { id } = useParams();
@@ -76,6 +97,27 @@ export const Biblioteca = () => {
   const [nombreCarpeta, setNombreCarpeta] = useState("")
   // RF023: Estado para controlar archivos ya subidos que se deben ocultar
   const [uploadedFileNames, setUploadedFileNames] = useState(new Set())
+  const [categorias, setCategorias] = useState([])
+  const [categoriaUpload, setCategoriaUpload] = useState('')
+  // Nombres personalizados (sin extensión) por archivo seleccionado
+  const [customNames, setCustomNames] = useState({})
+  // Archivos seleccionados que ya pasaron la verificación de contenido real (no solo extensión/MIME)
+  const [verifiedFiles, setVerifiedFiles] = useState([])
+  const [contentRejectedCount, setContentRejectedCount] = useState(0)
+  const [categoriaFiltro, setCategoriaFiltro] = useState('')
+
+  useEffect(() => {
+    const fetchCategorias = async () => {
+      try {
+        const response = await fetch(`${API_URL}/elements/categoria`)
+        const data = await response.json()
+        setCategorias((data.data || []).filter(c => c.estado !== false))
+      } catch (error) {
+        console.error("Error al obtener categorías:", error)
+      }
+    }
+    fetchCategorias()
+  }, [])
 
   // Mapa de iconos para el modal
   const modalIconMap = {
@@ -117,8 +159,23 @@ export const Biblioteca = () => {
   const getExt = (filename) => {
     return '.' + filename.split('.').pop().toLowerCase()
   }
+  const MAX_NAME_LENGTH = 150
+  const INVALID_NAME_CHARS = /[\\/:*?"<>|\x00-\x1f]/
+  const fileKey = (file) => `${file.name}-${file.size}-${file.lastModified ?? ''}`
+  const splitName = (filename) => {
+    const i = filename.lastIndexOf('.')
+    return i > 0 ? { base: filename.slice(0, i), ext: filename.slice(i) } : { base: filename, ext: '' }
+  }
+  // Devuelve un mensaje de error o null si el nombre es válido
+  const validateBaseName = (base, ext) => {
+    const v = base.trim()
+    if (!v) return 'El nombre no puede estar vacío'
+    if (INVALID_NAME_CHARS.test(v)) return 'No se permiten los caracteres \\ / : * ? " < > |'
+    if (v.startsWith('.')) return 'El nombre no puede comenzar con un punto'
+    if (v.length + ext.length > MAX_NAME_LENGTH) return `Máximo ${MAX_NAME_LENGTH} caracteres`
+    return null
+  }
   const {
-    acceptedFiles,
     fileRejections,
     getRootProps,
     getInputProps,
@@ -127,6 +184,13 @@ export const Biblioteca = () => {
   } = useDropzone({
     maxSize,
     accept: ALLOWED_LIBRARY_ACCEPT,
+    // Tras el filtro por extensión/MIME/tamaño, se lee el contenido real de cada archivo
+    // (firmas, ejecutables disfrazados, macros, zips peligrosos...). Solo los verificados se pueden subir.
+    onDrop: async (accepted) => {
+      const { valid, rejected } = await filterValidFiles(accepted, 'library')
+      setVerifiedFiles(valid)
+      setContentRejectedCount(rejected.length)
+    },
     validator: (file) => {
       const ext = getExt(file.name)
       if (!ALLOWED_EXTENSIONS.has(ext)) {
@@ -266,13 +330,33 @@ export const Biblioteca = () => {
   const handleOnSubmit = async (e) => {
     e.preventDefault()
 
+    if (!categoriaUpload) {
+      toast.error('Debes seleccionar una categoría antes de subir los archivos.')
+      return
+    }
+
+    // Validar los nombres antes de enviar
+    const nombres = []
+    for (const archivo of verifiedFiles) {
+      const { base, ext } = splitName(archivo.name)
+      const chosen = customNames[fileKey(archivo)] ?? base
+      const err = validateBaseName(chosen, ext)
+      if (err) {
+        toast.error(`${archivo.name}: ${err}`)
+        return
+      }
+      nombres.push(chosen.trim())
+    }
+
     const data = new FormData()
-    acceptedFiles.forEach((archivo) => {
+    verifiedFiles.forEach((archivo) => {
       data.append("archivos", archivo)
     })
+    data.append("nombres", JSON.stringify(nombres))
     data.append("userId", user._id)
     data.append("userType", user.tipoUsuario) // RF023: Enviar tipo de usuario
     data.append("folderId", id)
+    data.append("categoriaId", categoriaUpload)
 
     // Ejecutar la petición y usar toast.promise para el estado de la operación.
     const result = await toast.promise(
@@ -305,7 +389,7 @@ export const Biblioteca = () => {
         success: (data) => {
           // RF023: Marcar archivos como subidos para ocultarlos de la UI
           const newUploadedNames = new Set(uploadedFileNames);
-          acceptedFiles.forEach(file => newUploadedNames.add(file.name));
+          verifiedFiles.forEach(file => newUploadedNames.add(file.name));
           setUploadedFileNames(newUploadedNames);
           
           // Limpiar input
@@ -352,21 +436,19 @@ export const Biblioteca = () => {
   
   const handleSearch = useCallback(async () => {
     const q = nombre.trim()
-    if (q === '') return
+    if (q === '' && !categoriaFiltro) return
     const qLower = q.toLowerCase()
 
     try {
+      const params = new URLSearchParams({ global: 'true', orden: 'asc' })
+      if (q) params.set('nombre', q)
+      if (categoriaFiltro) params.set('categoria', categoriaFiltro)
       const respuesta = await fetch(
-        `${API_URL}/biblioteca/search?q=${q}${publicoParam}`,
-        {
-          headers: {
-            "Authorization": `Bearer ${localStorage.getItem("token")}`,
-          },
-        }
+        `${API_URL}/biblioteca/list/0?${params.toString()}${publicoParam}`
       )
       const data = await respuesta.json()
 
-      const archivos = (data.files || []).map(file => ({
+      const archivos = (data.contentFile || []).map(file => ({
         nombre: file.nombre,
         autor: file.autor?.nombre || "Desconocido",
         size: `${(file.tamano / (1024 * 1024)).toFixed(2)} MB`,
@@ -375,7 +457,7 @@ export const Biblioteca = () => {
         id: file._id
       }))
 
-      const carpetas = (data.folders || []).map(folder => ({
+      const carpetas = (data.contentFolder || []).map(folder => ({
         nombre: folder.nombre,
         autor: "",
         size: "",
@@ -384,15 +466,15 @@ export const Biblioteca = () => {
       }))
 
       const todos = [...carpetas, ...archivos]
-      const filtradosPorPrefijo = todos.filter(doc => 
-        doc.nombre.toLowerCase().startsWith(qLower)
-      )
+      const filtradosPorPrefijo = qLower
+        ? todos.filter(doc => doc.nombre.toLowerCase().startsWith(qLower))
+        : todos
       setDocumentos(filtradosPorPrefijo)
       setDocumentosFiltrados(filtradosPorPrefijo)
     } catch (error) {
       console.error("Error al obtener archivos:", error)
     }
-  }, [nombre, publicoParam])
+  }, [nombre, categoriaFiltro, publicoParam])
 
   // Crear carpeta
   const handleCrearCarpeta = async () => {
@@ -441,15 +523,21 @@ export const Biblioteca = () => {
   }
 
   // Renderizar archivos aceptados (RF023: filtrar los que ya fueron subidos)
-  const files = acceptedFiles
+  const files = verifiedFiles
     .filter(file => !uploadedFileNames.has(file.name))
     .map(file => (
     <div
-      key={`${file.name}-${file.size}-${file.lastModified ?? ''}`}
+      key={fileKey(file)}
       className='flex flex-wrap justify-center gap-4 w-full max-w-6xl p-4'
     >
+      <FileNameField
+        ext={splitName(file.name).ext}
+        value={customNames[fileKey(file)] ?? splitName(file.name).base}
+        error={validateBaseName(customNames[fileKey(file)] ?? splitName(file.name).base, splitName(file.name).ext)}
+        onChange={(v) => setCustomNames(prev => ({ ...prev, [fileKey(file)]: v }))}
+      />
       <DocumentCard
-        name={file.name}
+        name={customNames[fileKey(file)] !== undefined ? customNames[fileKey(file)].trim() + splitName(file.name).ext : file.name}
         author={user?.nombre || "Anónimo"}
         size={`${(file.size / (1024 * 1024)).toFixed(2)} MB`}
         type={file.type}
@@ -457,16 +545,17 @@ export const Biblioteca = () => {
     </div>
   ))
 
-  // RF023: Resetear el Set cuando acceptedFiles cambie (nueva selección)
+  // RF023: Resetear el Set cuando verifiedFiles cambie (nueva selección)
   useEffect(() => {
     // Cuando el usuario selecciona archivos (nuevos o los mismos), limpiar el Set
     setUploadedFileNames(new Set());
-  }, [acceptedFiles])
+    setCustomNames({});
+  }, [verifiedFiles])
 
   // Effect: Búsqueda con debounce
   useEffect(() => {
     const q = nombre.trim()
-    if (q === '') {
+    if (q === '' && !categoriaFiltro) {
       fetchFolderContents()
       return
     }
@@ -475,7 +564,7 @@ export const Biblioteca = () => {
       handleSearch()
     }, 400)
     return () => clearTimeout(delayDebounce)
-  }, [nombre, handleSearch, fetchFolderContents])
+  }, [nombre, categoriaFiltro, handleSearch, fetchFolderContents])
 
   // Effect: Cargar contenido inicial
   useEffect(() => {
@@ -515,7 +604,13 @@ export const Biblioteca = () => {
 
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [isMoveActive, setIsMoveActive] = useState(false);
-  
+
+  useFormShortcuts({
+    isOpen: mostrarModal,
+    onSave: handleCrearCarpeta,
+    onClose: () => setMostrarModal(false),
+  });
+
   const toggleFileSelection = (doc) =>{
     setSelectedFiles(prev => {
 	    const exists = prev.some(f => f.id === doc.id);
@@ -689,15 +784,30 @@ export const Biblioteca = () => {
             )}
           </div>
 
-          {fileRejections.length > 0 && (
+          {(fileRejections.length > 0 || contentRejectedCount > 0) && (
             <div className="mt-4 text-red-600">
-              Algunos archivos no se pudieron subir por exceder el tamaño máximo permitido de 80 MB.
+              {(() => {
+                const n = fileRejections.length + contentRejectedCount
+                return n === 1 ? 'Un archivo fue rechazado' : `${n} archivos fueron rechazados`
+              })()}:
+              {' '}formato no permitido (solo PDF, Excel, Word, PPT, TXT, PNG, JPG, WEBP, ZIP y RAR), contenido que no coincide con la extensión o tamaño superior a 200 MB.
             </div>
           )}
 
-          {acceptedFiles.length !== 0 && (
+          {verifiedFiles.length !== 0 && (
             <div className="w-full max-w-6xl px-4 mt-6 space-y-6">
-              <div className="flex justify-center">
+              <div className="flex flex-col items-center gap-3">
+                <select
+                  value={categoriaUpload}
+                  onChange={(e) => setCategoriaUpload(e.target.value)}
+                  required
+                  className="w-full md:w-64 px-4 py-2 border rounded-xl text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="">Selecciona una categoría *</option>
+                  {categorias.map(c => (
+                    <option key={c._id} value={c._id}>{c.nombre}</option>
+                  ))}
+                </select>
                 <button
                   onClick={handleOnSubmit}
                   className="bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-6 rounded-xl shadow-md transition focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -734,6 +844,16 @@ export const Biblioteca = () => {
             <option value="text">TXT</option>
             <option value="img">IMG</option>
             <option value="zip">ZIP</option>
+          </select>
+          <select
+            value={categoriaFiltro}
+            onChange={(e) => setCategoriaFiltro(e.target.value)}
+            className="w-full md:w-48 px-4 py-2 border rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500"
+          >
+            <option value="">Todas las categorías</option>
+            {categorias.map(c => (
+              <option key={c._id} value={c._id}>{c.nombre}</option>
+            ))}
           </select>
           <button
             className="w-full focus:ring focus:outline md:w-auto px-6 py-3 bg-blue-600 text-white rounded-xl hover:bg-blue-700 transition-colors"

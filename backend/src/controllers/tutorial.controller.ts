@@ -1,5 +1,6 @@
-import { Request, Response} from "express";
+import { Request, Response } from "express";
 import { modelTutorial } from "../models/tutorial.model";
+import { crearPublicacionAutomatica } from "../services/publicacionAutomatica.service";
 
 /*
  * Crear un tutorial
@@ -23,6 +24,28 @@ export const createTutorial = async (req: Request, res: Response): Promise<void>
     });
 
     const saved = await nuevoTutorial.save();
+
+    // BKD70: al publicar un tutorial se genera una publicación automática en
+    // el feed general, igual que ocurre con eventos y emprendimientos.
+    try {
+      const autorId = (req as any).user?._id;
+      if (!autorId) throw new Error("Usuario no autenticado");
+
+      await crearPublicacionAutomatica({
+        titulo: saved.nombre,
+        descripcion: saved.descripcion,
+        url: saved.url,
+        autorId,
+        publicacionOrigenId: saved._id,
+        tagOrigen: "tutorial",
+      });
+    } catch (autoError) {
+      console.warn(
+        "No se pudo crear la publicación automática del tutorial:",
+        autoError,
+      );
+    }
+
     res.status(201).json(saved);
   } catch (error: any) {
     console.error(error);
@@ -109,5 +132,3 @@ export const updateTutorial = async (req: Request, res: Response): Promise<void>
     res.status(500).json({ message: "Error al actualizar el tutorial" });
   }
 };
-
-

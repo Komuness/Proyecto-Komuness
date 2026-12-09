@@ -3,26 +3,45 @@ import { useAuth } from "../components/context/AuthContext";
 import { toast } from "react-hot-toast";
 import { API_URL } from "../utils/api";
 import ProyectosDestacadosModal from "../components/proyectosDestacadosModal";
+import ConfirmDialog from "./ConfirmDialog";
+import { IoMdAlert } from "react-icons/io";
 import ReactMarkdown from "react-markdown";
+
+// Minúsculas y sin tildes, para que "orquesta comunitaria" encuentre "Orquesta Comunitaria"
+const normalizarTexto = (texto = "") =>
+  texto.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
 
 export const ProyectosDestacados = () => {
   const { user } = useAuth();
   const [mostrarModal, setMostrarModal] = useState(false);
   const [proyectos, setProyectos] = useState([]);
-  const [proyectoEditando, setProyectoEditando] = useState(null); // null = crear desde cero, objeto = editar tutorial
+  const [proyectoEditando, setProyectoEditando] = useState(null); // null = crear desde cero, objeto = editar proyecto
+  const [busqueda, setBusqueda] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [eliminandoId, setEliminandoId] = useState(null);
 
   useEffect(() => {
     fetchProyectos();
   }, []);
 
   ///////////////////// CRUD
-  const handleDeleteProyecto = async (proyecto) => {
-    if (!window.confirm("¿Está seguro de que quiere eliminar este proyecto?"))
-      return;
+  const handleDeleteProyecto = (proyecto) => {
+    setDeleteTarget({ id: proyecto._id, nombre: proyecto.nombre });
+  };
+
+  const cancelarEliminacion = () => {
+    if (eliminandoId) return;
+    setDeleteTarget(null);
+  };
+
+  const confirmarEliminacion = async () => {
+    if (!deleteTarget || eliminandoId) return;
+    const { id, nombre } = deleteTarget;
 
     try {
+      setEliminandoId(id);
       const response = await fetch(
-        `${API_URL}/proyectos-destacados/delete-proyecto/${proyecto._id}`,
+        `${API_URL}/proyectos-destacados/delete-proyecto/${id}`,
         {
           method: "DELETE",
           headers: {
@@ -30,16 +49,20 @@ export const ProyectosDestacados = () => {
           },
         },
       );
+
       if (response.ok) {
-        toast.success("Proyecto eliminado");
+        toast.success(`Proyecto "${nombre}" eliminado`);
+        setDeleteTarget(null);
         fetchProyectos();
       } else {
-        const errorData = await response.json();
+        const errorData = await response.json().catch(() => ({}));
         toast.error(errorData.message || "Error al eliminar el proyecto");
       }
     } catch (e) {
       toast.error("Error al eliminar el proyecto");
       console.error(e);
+    } finally {
+      setEliminandoId(null);
     }
   };
 
@@ -126,6 +149,12 @@ export const ProyectosDestacados = () => {
 
   const esAdmin = user && (user.tipoUsuario === 0 || user.tipoUsuario === 1);
 
+  // Buscador por nombre (UI64): filtra en el cliente mientras se escribe
+  const terminoBusqueda = normalizarTexto(busqueda);
+  const proyectosFiltrados = terminoBusqueda
+    ? proyectos.filter((p) => normalizarTexto(p.nombre).includes(terminoBusqueda))
+    : proyectos;
+
   ///////////////////////////////////////
 
   return (
@@ -158,8 +187,43 @@ export const ProyectosDestacados = () => {
         </div>
       )}
 
+      {/* Buscador por nombre */}
+      <div className="w-full max-w-6xl px-4 py-2">
+        <div className="relative">
+          <input
+            type="search"
+            aria-label="Buscar proyecto por nombre"
+            placeholder="Buscar proyecto por nombre..."
+            className="w-full px-4 py-2 pr-10 border rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 border-gray-300 shadow-sm text-black"
+            value={busqueda}
+            onChange={(e) => setBusqueda(e.target.value)}
+          />
+          {busqueda && (
+            <button
+              type="button"
+              aria-label="Limpiar búsqueda"
+              onClick={() => setBusqueda("")}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 hover:text-gray-800 text-xl leading-none"
+            >
+              ×
+            </button>
+          )}
+        </div>
+        {terminoBusqueda && (
+          <p className="mt-2 text-sm text-gray-200">
+            {proyectosFiltrados.length} de {proyectos.length} proyectos
+          </p>
+        )}
+      </div>
+
+      {terminoBusqueda && proyectosFiltrados.length === 0 && (
+        <p className="w-full max-w-6xl text-center text-gray-200 bg-white/10 rounded-xl p-6">
+          No hay proyectos que coincidan con “{busqueda.trim()}”.
+        </p>
+      )}
+
       {/* cada tutorial tiene video si es de YT o link si no y el boton de borrar*/}
-      {proyectos.map((proyecto) => (
+      {proyectosFiltrados.map((proyecto) => (
         <div
           key={proyecto._id}
           className="w-full max-w-6xl bg-white/10 rounded-xl p-4"
@@ -220,14 +284,36 @@ export const ProyectosDestacados = () => {
               </button>
               <button
                 onClick={() => handleDeleteProyecto(proyecto)}
-                className="bg-red-600 hover:bg-red-700 text-white text-sm font-medium px-4 py-2 rounded-lg shadow"
+                disabled={eliminandoId === proyecto._id}
+                className="bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-sm font-medium px-4 py-2 rounded-lg shadow"
               >
-                − Eliminar
+                {eliminandoId === proyecto._id ? "Eliminando..." : "− Eliminar"}
               </button>
             </div>
           )}
         </div>
       ))}
+
+      <ConfirmDialog
+        dialog={{
+          isOpen: !!deleteTarget,
+          title: "Borrado definitivo",
+          message: (
+            <>
+              ¿Estás seguro de eliminar el proyecto destacado{" "}
+              <strong>{deleteTarget?.nombre}</strong>?
+            </>
+          ),
+          hint: "Esta acción es permanente y no se puede deshacer.",
+          confirmText: eliminandoId ? "Eliminando..." : "Eliminar",
+          cancelText: "Cancelar",
+          tone: "danger",
+          icon: <IoMdAlert size={26} />,
+          loading: !!eliminandoId,
+        }}
+        onConfirm={confirmarEliminacion}
+        onCancel={cancelarEliminacion}
+      />
     </div>
   );
 };
